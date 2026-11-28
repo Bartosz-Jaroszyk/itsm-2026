@@ -1,0 +1,33 @@
+11:31:17 candidate itsmlab.local/lab6-candidate:d3ce71593299, stable ghcr.io/swasik/svcdesk-v2-seeded:2.0.0, strategy canary
+11:31:17 config: SLO window 28d; availability 0.995 (max burn 10); latency 0.99 under 0.3s (max burn 10); min_requests 150; interval 5s; timeout 170s; steps 10 50 % for 45 20 s
+11:31:17 Prometheus http://prometheus:9090; Caddy admin http://edge:2019
+11:31:17 action [read-only] read the initial Caddy weights: 100 0
+11:31:17 weights now 100 0
+11:31:17 action [closed-loop] set stable-only weights 100/0 before starting the candidate
+ Container itsmlab6-0c9a453f-svcdesk-canary-1 Recreate 
+ Container itsmlab6-0c9a453f-svcdesk-canary-1 Recreated 
+ Container itsmlab6-0c9a453f-svcdesk-canary-1 Starting 
+ Container itsmlab6-0c9a453f-svcdesk-canary-1 Started 
+ Container itsmlab6-0c9a453f-svcdesk-canary-1 Waiting 
+ Container itsmlab6-0c9a453f-svcdesk-canary-1 Healthy 
+11:31:18 svcdesk-canary runs itsmlab.local/lab6-candidate:d3ce71593299
+11:31:18 action [closed-loop] start svcdesk-canary with the candidate at weight 0
+11:31:18 weights now 90 10
+11:31:18 action [closed-loop] route 90% to stable and 10% to canary
+11:31:34 action [read-only] canary 10%: requests=45.90829082908291 5xx_share=0.5358413374085312 latency_bad_share=0
+11:31:34 canary step 10% waiting: requests=45.90829082908291/150 5xx_share=0.5358413374085312/0.05 latency_bad_share=0/0.1
+11:31:39 action [read-only] canary 10%: requests=65.90819387959196 5xx_share=0.47650565420102226 latency_bad_share=0
+11:31:39 canary step 10% waiting: requests=65.90819387959196/150 5xx_share=0.47650565420102226/0.05 latency_bad_share=0/0.1
+11:31:44 action [read-only] canary 10%: requests=84.8677 5xx_share=0.463581551049457 latency_bad_share=0
+11:31:44 canary step 10% waiting: requests=84.8677/150 5xx_share=0.463581551049457/0.05 latency_bad_share=0/0.1
+11:31:49 action [read-only] canary 10%: requests=105.90811632465298 5xx_share=0.47584545533175937 latency_bad_share=0
+11:31:49 canary step 10% waiting: requests=105.90811632465298/150 5xx_share=0.47584545533175937/0.05 latency_bad_share=0/0.1
+11:31:54 action [read-only] canary 10%: requests=124.88792586172414 5xx_share=0.4590896618289403 latency_bad_share=0
+11:31:54 canary step 10% waiting: requests=124.88792586172414/150 5xx_share=0.4590896618289403/0.05 latency_bad_share=0/0.1
+11:31:59 action [read-only] canary 10%: requests=145.91216640950913 5xx_share=0.45459729442133506 latency_bad_share=0
+11:31:59 canary step 10% waiting: requests=145.91216640950913/150 5xx_share=0.45459729442133506/0.05 latency_bad_share=0/0.1
+11:32:04 action [read-only] canary 10%: requests=165.90807270181753 5xx_share=0.45402738361976663 latency_bad_share=0
+11:32:04 weights now 100 0
+11:32:04 action [closed-loop] restore stable-only weights 100/0: canary 5xx share 0.45402738361976663 exceeded limit 0.05
+11:32:04 record: /tmp/itsmlab6-75vth22l/run-4-rc.4/record/CHANGE.md
+11:32:04 outcome: rolled-back - canary 5xx share 0.45402738361976663 exceeded limit 0.05 (47 s)
