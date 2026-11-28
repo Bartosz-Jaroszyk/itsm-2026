@@ -16,5 +16,9 @@ lab6_deploy:
     - {weight: 10, min_duration: 45s}  # at most 20, each 1 to 99); min_duration 5s to 120s. After the last
     - {weight: 50, min_duration: 20s}  # step passes, promote.
   timeout: 170s                        # the script's own deadline, at most 170s (the course kills it at 180 s)
-  shadow: null                         # Stretch 1: {tool: nginx, min_requests: 150} - more than the 120 searches a hang may answer
-  flag: null                           # Stretch 2: {name: svcdesk-2-1, steps: [{percent: 10, min_duration: 30s}, ...]}
+  shadow: {tool: nginx, min_requests: 150} # Stretch 1: observe >120 mirrored searches before user exposure
+  flag:                                 # Stretch 2: flag ramp while all traffic is routed to the candidate
+    name: svcdesk-2-1
+    steps:
+      - {percent: 10, min_duration: 45s}
+      - {percent: 30, min_duration: 20s}

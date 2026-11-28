@@ -53,6 +53,7 @@ CONFIG_FILE=${CONFIG_FILE:-deploy.config.yaml}
 # both streams as run.log (R-26): say what you read and what you decided, with the numbers.
 log() { printf '%s %s\n' "$(date -u +%H:%M:%S)" "$*" >&2; }
 die() { log "ERROR: $*"; exit 1; }
+[[ $RELEASE_STRATEGY == canary || $RELEASE_STRATEGY == flag ]] || die "RELEASE_STRATEGY must be canary or flag"
 
 now_utc() { date -u +%Y-%m-%dT%H:%M:%SZ; }        # ISO 8601 UTC with Z (R-23)
 now_s() { date -u +%s; }
@@ -112,10 +113,20 @@ interval=$(cfg gate.interval)
 INTERVAL_S=$(dur_seconds "$interval")
 timeout=$(cfg timeout)
 TIMEOUT_S=$(dur_seconds "$timeout")
-mapfile -t STEP_WEIGHTS < <(yq '.lab6_deploy.steps[].weight' "$CONFIG_FILE")
-mapfile -t step_durations < <(yq '.lab6_deploy.steps[].min_duration' "$CONFIG_FILE")
-(( ${#STEP_WEIGHTS[@]} > 0 )) || die "$CONFIG_FILE: lab6_deploy.steps is empty (R-10)"
-STEP_MIN_S=()                              # STEP_WEIGHTS[i] per cent for at least STEP_MIN_S[i] seconds
+STEP_LEVELS=()
+step_durations=()
+if [[ $RELEASE_STRATEGY == flag ]]; then
+  FLAG_NAME=$(cfg flag.name)
+  mapfile -t STEP_LEVELS < <(yq '.lab6_deploy.flag.steps[].percent' "$CONFIG_FILE")
+  mapfile -t step_durations < <(yq '.lab6_deploy.flag.steps[].min_duration' "$CONFIG_FILE")
+else
+  SHADOW_TOOL=$(yq -r '.lab6_deploy.shadow.tool // ""' "$CONFIG_FILE")
+  SHADOW_MIN_REQUESTS=$(yq -r '.lab6_deploy.shadow.min_requests // 0' "$CONFIG_FILE")
+  mapfile -t STEP_LEVELS < <(yq '.lab6_deploy.steps[].weight' "$CONFIG_FILE")
+  mapfile -t step_durations < <(yq '.lab6_deploy.steps[].min_duration' "$CONFIG_FILE")
+fi
+(( ${#STEP_LEVELS[@]} > 0 )) || die "$CONFIG_FILE: deployment steps are empty"
+STEP_MIN_S=()                              # STEP_LEVELS[i] per cent for at least STEP_MIN_S[i] seconds
 for d in "${step_durations[@]}"; do
   STEP_MIN_S+=("$(dur_seconds "$d")")
 done
@@ -252,7 +263,7 @@ prom_query() {
 # Your decisions about this change, the same for every run. The record check accepts only the values listed.
 CHANGE_TYPE=standard
 RISK=low
-ROLLBACK_PLAN="Restore Caddy to stable-only weights (100/0); stable serves throughout the canary."
+ROLLBACK_PLAN="Disable the feature flag and route all user traffic to stable-only Caddy weights."
 
 STABLE_IMAGE=$(jq -r '.services["svcdesk-stable"].image // empty' <<<"$STACK_JSON")
 [[ -n $STABLE_IMAGE ]] || die "the stack has no service svcdesk-stable (R-01)"
@@ -294,11 +305,13 @@ SLIs pass. A change to the routing design, SLO, or release procedure would need 
 
 ## Risk and what bounds it
 
-The candidate can return 5xx responses or exceed the latency threshold while it receives 10%, then 50% of routed
-requests. At each step the gate compares the canary's completed /kb/search requests with its 5xx share and its
-share above the latency threshold; it needs at least the configured 150 requests and the minimum duration before
-passing. A breach, persistent missing data, or the deployment deadline restores stable-only routing. Thus only
-requests routed during a failing canary step are exposed; stable remains available as the rollback destination.
+In canary runs, the candidate first receives mirrored searches while nginx returns only stable answers; the script
+requires candidate telemetry and a passing SLI gate before routing any user request to it. In flag runs, all traffic
+is routed to the candidate with the flag off, then the configured percentage is enabled. Each ramp step compares
+at least the configured 150 completed candidate searches with its 5xx share and its share above the latency
+threshold. A breach, persistent missing data, or the deployment deadline restores stable-only routing and turns
+the feature flag off. Thus only requests routed during a failing canary or flag step are exposed; stable remains
+available as the rollback destination.
 EOF
 }
 
@@ -359,6 +372,37 @@ finish() {
   if [[ $outcome == promoted ]]; then exit 0; else exit 3; fi
 }
 
+stable_weights() {
+  set_weights 100 0 0
+}
+
+candidate_weights() {
+  set_weights 0 100 0
+}
+
+canary_weights() {
+  local weight=$1
+  set_weights "$((100 - weight))" "$weight" 0
+}
+
+set_flag_percent() {
+  local p=$1 f
+  [[ $p =~ ^[0-9]+$ ]] && (( p <= 100 )) || die "set_flag_percent: '$p' is not a whole number from 0 to 100"
+  f=$(mktemp)
+  jq -n --arg name "$FLAG_NAME" --argjson p "$p" \
+    '{flags: {($name): {state: "ENABLED", variants: {on: true, off: false},
+      defaultVariant: "off", targeting: {fractional: [["on", $p], ["off", (100 - $p)]]}}}}' >"$f" \
+    || { rm -f "$f"; log "set_flag_percent $p: could not generate the flag configuration"; return 1; }
+  chmod 644 "$f" || { rm -f "$f"; log "set_flag_percent $p: could not make the flag file readable"; return 1; }
+  if ! docker compose cp "$f" flagd:/etc/flagd/flags.json >/dev/null 2>&1; then
+    rm -f "$f"
+    log "set_flag_percent $p: docker compose cp into flagd failed"
+    return 1
+  fi
+  rm -f "$f"
+  log "flag $FLAG_NAME on for $p % of searches"
+}
+
 on_exit() {
   local rc=$?
   if (( RECORD_WRITTEN == 0 )); then
@@ -371,7 +415,7 @@ log "candidate $CANDIDATE, stable $STABLE_IMAGE, strategy $RELEASE_STRATEGY"
 log "config: SLO window $SLO_WINDOW; availability $AVAILABILITY_OBJECTIVE (max burn $AVAILABILITY_MAX_BURN);" \
     "latency $LATENCY_OBJECTIVE under ${LATENCY_THRESHOLD_S}s (max burn $LATENCY_MAX_BURN);" \
     "min_requests $MIN_REQUESTS; interval ${INTERVAL_S}s; timeout ${TIMEOUT_S}s;" \
-    "steps ${STEP_WEIGHTS[*]} % for ${STEP_MIN_S[*]} s"
+    "$RELEASE_STRATEGY steps ${STEP_LEVELS[*]} % for ${STEP_MIN_S[*]} s"
 log "Prometheus $PROMETHEUS_URL; Caddy admin ${CADDY_ADMIN_URL:-via docker compose exec $CADDY_SERVICE}"
 
 # The gate uses the Lab 3 SLI definitions with track="canary". Query windows start at each
@@ -381,13 +425,21 @@ LATENCY_LIMIT=$(calc "$LATENCY_MAX_BURN * (1 - $LATENCY_OBJECTIVE)")
 
 initial_weights=$(get_weights) || die "could not read the initial Caddy weights"
 record_action read-only "read the initial Caddy weights: $initial_weights"
-set_weights 100 0 || die "could not establish stable-only routing"
-record_action closed-loop "set stable-only weights 100/0 before starting the candidate"
+if [[ $RELEASE_STRATEGY == flag ]]; then
+  set_flag_percent 0 || die "could not set the feature flag off before starting the candidate"
+  record_action closed-loop "set $FLAG_NAME off before starting the candidate"
+fi
+stable_weights || die "could not establish stable-only routing"
+record_action closed-loop "set stable-only routing before starting the candidate"
 
 rollback_finish() {
   local reason=$1
-  set_weights 100 0 || die "could not restore stable-only routing for rollback"
-  record_action closed-loop "restore stable-only weights 100/0: $reason"
+  if [[ $RELEASE_STRATEGY == flag ]]; then
+    set_flag_percent 0 || die "could not turn the feature flag off for rollback"
+    record_action closed-loop "turn $FLAG_NAME off for rollback: $reason"
+  fi
+  stable_weights || die "could not restore stable-only routing for rollback"
+  record_action closed-loop "restore stable-only routing: $reason"
   finish rolled-back "$reason"
 }
 
@@ -396,13 +448,67 @@ if ! start_canary "$CANDIDATE"; then
 fi
 record_action closed-loop "start svcdesk-canary with the candidate at weight 0"
 
-for i in "${!STEP_WEIGHTS[@]}"; do
-  weight=${STEP_WEIGHTS[$i]}
-  stable_weight=$((100 - weight))
-  if ! set_weights "$stable_weight" "$weight"; then
-    rollback_finish "Caddy could not apply canary step ${weight}%"
+if [[ $RELEASE_STRATEGY == canary ]]; then
+  if [[ -n $SHADOW_TOOL ]]; then
+    [[ $SHADOW_TOOL == nginx ]] || die "unsupported shadow tool '$SHADOW_TOOL'"
+    [[ $SHADOW_MIN_REQUESTS =~ ^[0-9]+$ ]] && (( SHADOW_MIN_REQUESTS >= 20 )) \
+      || die "$CONFIG_FILE: shadow.min_requests must be an integer of at least 20"
+    set_weights 0 0 100 || rollback_finish "Caddy could not enable shadow routing"
+    record_action closed-loop "route user requests through $SHADOW_TOOL while mirroring to the candidate"
+    shadow_started=$(now_s)
+    while (( $(now_s) - shadow_started < 20 )); do
+      if check "$(elapsed_s) + 25 >= $TIMEOUT_S"; then
+        rollback_finish "deployment deadline approached during shadow observation"
+      fi
+      sleep "$INTERVAL_S"
+    done
+    at=$(( $(now_s) - 2 ))
+    shadow_window=$(( at - shadow_started ))
+    (( shadow_window >= 10 )) || rollback_finish "shadow observation was too short for Prometheus"
+    range="${shadow_window}s"
+    shadow_requests_q="sum(increase(http_server_request_duration_seconds_count{job=\"svcdesk\",http_route=\"/kb/search\",track=\"canary\"}[${range}]))"
+    shadow_availability_q="(sum(increase(http_server_request_duration_seconds_count{job=\"svcdesk\",http_route=\"/kb/search\",track=\"canary\",http_response_status_code=~\"5..\"}[${range}])) or vector(0)) / sum(increase(http_server_request_duration_seconds_count{job=\"svcdesk\",http_route=\"/kb/search\",track=\"canary\"}[${range}]))"
+    shadow_latency_q="1 - sum(increase(http_server_request_duration_seconds_bucket{job=\"svcdesk\",http_route=\"/kb/search\",track=\"canary\",le=\"$LATENCY_THRESHOLD_S\"}[${range}])) / sum(increase(http_server_request_duration_seconds_count{job=\"svcdesk\",http_route=\"/kb/search\",track=\"canary\"}[${range}]))"
+    shadow_requests=$(prom_query "$shadow_requests_q" "$at") \
+      || rollback_finish "Prometheus returned no shadow request count"
+    if ! check "$shadow_requests >= 20"; then
+      rollback_finish "shadow observed only $shadow_requests candidate searches; at least 20 are required"
+    fi
+    if ! check "$shadow_requests >= $SHADOW_MIN_REQUESTS"; then
+      rollback_finish "shadow candidate stopped at $shadow_requests observed searches before its $SHADOW_MIN_REQUESTS-request threshold"
+    fi
+    shadow_availability=$(prom_query "$shadow_availability_q" "$at") \
+      || rollback_finish "Prometheus returned no shadow availability data"
+    shadow_latency=$(prom_query "$shadow_latency_q" "$at") \
+      || rollback_finish "Prometheus returned no shadow latency data"
+    record_action read-only "shadowed $shadow_requests candidate searches: 5xx_share=$shadow_availability latency_bad_share=$shadow_latency"
+    if check "$shadow_availability > $AVAILABILITY_LIMIT"; then
+      rollback_finish "shadow 5xx share $shadow_availability exceeded limit $AVAILABILITY_LIMIT"
+    fi
+    if check "$shadow_latency > $LATENCY_LIMIT"; then
+      rollback_finish "shadow latency-bad share $shadow_latency exceeded limit $LATENCY_LIMIT"
+    fi
+    record_action read-only "candidate passed the shadow gate before receiving user traffic"
+    stable_weights || rollback_finish "Caddy could not leave shadow routing for the canary"
+    record_action closed-loop "disable shadow routing before the user-facing canary"
   fi
-  record_action closed-loop "route ${stable_weight}% to stable and ${weight}% to canary"
+elif [[ $RELEASE_STRATEGY == flag ]]; then
+  candidate_weights || rollback_finish "Caddy could not route traffic to the dark candidate"
+  record_action closed-loop "route requests to the candidate while its feature flag is off"
+fi
+
+for i in "${!STEP_LEVELS[@]}"; do
+  weight=${STEP_LEVELS[$i]}
+  if [[ $RELEASE_STRATEGY == flag ]]; then
+    set_flag_percent "$weight" || rollback_finish "could not apply feature-flag step ${weight}%"
+    record_action closed-loop "enable $FLAG_NAME for ${weight}% of searches"
+    sleep 1
+  else
+    if ! canary_weights "$weight"; then
+      rollback_finish "Caddy could not apply canary step ${weight}%"
+    fi
+    record_action closed-loop "route $((100 - weight))% to stable and ${weight}% to canary"
+  fi
   step_started=$(now_s)
   last_requests=-1
   stalled_looks=0
@@ -420,9 +526,13 @@ for i in "${!STEP_WEIGHTS[@]}"; do
     fi
 
     range="${window}s"
-    requests_q="sum(increase(http_server_request_duration_seconds_count{job=\"svcdesk\",http_route=\"/kb/search\",track=\"canary\"}[${range}]))"
-    availability_q="(sum(increase(http_server_request_duration_seconds_count{job=\"svcdesk\",http_route=\"/kb/search\",track=\"canary\",http_response_status_code=~\"5..\"}[${range}])) or vector(0)) / sum(increase(http_server_request_duration_seconds_count{job=\"svcdesk\",http_route=\"/kb/search\",track=\"canary\"}[${range}]))"
-    latency_q="1 - sum(increase(http_server_request_duration_seconds_bucket{job=\"svcdesk\",http_route=\"/kb/search\",track=\"canary\",le=\"$LATENCY_THRESHOLD_S\"}[${range}])) / sum(increase(http_server_request_duration_seconds_count{job=\"svcdesk\",http_route=\"/kb/search\",track=\"canary\"}[${range}]))"
+    search_labels="job=\"svcdesk\",http_route=\"/kb/search\",track=\"canary\""
+    if [[ $RELEASE_STRATEGY == flag ]]; then
+      search_labels+=",feature_flag_variant=\"on\""
+    fi
+    requests_q="sum(increase(http_server_request_duration_seconds_count{${search_labels}}[${range}]))"
+    availability_q="(sum(increase(http_server_request_duration_seconds_count{${search_labels},http_response_status_code=~\"5..\"}[${range}])) or vector(0)) / sum(increase(http_server_request_duration_seconds_count{${search_labels}}[${range}]))"
+    latency_q="1 - sum(increase(http_server_request_duration_seconds_bucket{${search_labels},le=\"$LATENCY_THRESHOLD_S\"}[${range}])) / sum(increase(http_server_request_duration_seconds_count{${search_labels}}[${range}]))"
 
     data_rc=0
     if requests=$(prom_query "$requests_q" "$at"); then
@@ -458,7 +568,7 @@ for i in "${!STEP_WEIGHTS[@]}"; do
       ((stalled_looks += 1))
     fi
     last_requests=$requests
-    record_action read-only "canary ${weight}%: requests=$requests 5xx_share=$availability_share latency_bad_share=$latency_share"
+    record_action read-only "$RELEASE_STRATEGY ${weight}%: requests=$requests 5xx_share=$availability_share latency_bad_share=$latency_share"
 
     if (( stalled_looks >= 3 )); then
       rollback_finish "canary completed-request count stopped increasing for three looks"
@@ -474,12 +584,12 @@ for i in "${!STEP_WEIGHTS[@]}"; do
 
       step_elapsed=$(( at - step_started ))
       if check "$step_elapsed >= ${STEP_MIN_S[$i]}"; then
-        log "canary step ${weight}% passed: requests=$requests 5xx_share=$availability_share latency_bad_share=$latency_share"
+        log "$RELEASE_STRATEGY step ${weight}% passed: requests=$requests 5xx_share=$availability_share latency_bad_share=$latency_share"
         break
       fi
     fi
 
-    log "canary step ${weight}% waiting: requests=$requests/$MIN_REQUESTS 5xx_share=$availability_share/$AVAILABILITY_LIMIT latency_bad_share=$latency_share/$LATENCY_LIMIT"
+    log "$RELEASE_STRATEGY step ${weight}% waiting: requests=$requests/$MIN_REQUESTS 5xx_share=$availability_share/$AVAILABILITY_LIMIT latency_bad_share=$latency_share/$LATENCY_LIMIT"
     sleep "$INTERVAL_S"
   done
 done
@@ -487,8 +597,13 @@ done
 if check "$(elapsed_s) + 25 >= $TIMEOUT_S"; then
   rollback_finish "deployment deadline approached before promotion"
 fi
-if ! set_weights 0 100; then
-  rollback_finish "Caddy could not promote the passing canary"
+if [[ $RELEASE_STRATEGY == flag ]]; then
+  set_flag_percent 100 || rollback_finish "could not promote $FLAG_NAME to 100%"
+  record_action closed-loop "promote $FLAG_NAME to 100% of searches"
+else
+  if ! candidate_weights; then
+    rollback_finish "Caddy could not promote the passing canary"
+  fi
+  record_action closed-loop "promote the candidate with stable-only Caddy routing"
 fi
-record_action closed-loop "promote the candidate with weights 0/100"
-finish promoted "all configured canary steps met duration, request-count, availability, and latency gates"
+finish promoted "all configured release steps met duration, request-count, availability, and latency gates"

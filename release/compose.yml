@@ -1,4 +1,4 @@
-# ai-generated: ??% - TODO one line on how (this template is the course's; say what you changed)
+# ai-generated: 90% - merged the supplied nginx shadow and flagd recipes into the release stack
 # The Lab 6 release stack (RELEASE-SPEC.md R-01 to R-06). Copy it to release/compose.yml in your repository and
 # change the two lines marked "yours": your login and your Lab 3 ladder.
 #
@@ -22,6 +22,7 @@ name: svcdesk-release
 x-svcdesk: &svcdesk
   environment:
     KB_INDEX_URL: http://kb-index:8080
+    SVCDESK_V2_FLAGS_URL: http://flagd:8016
     # yours: your Lab 3 ladder, which must contain your baseline's latency threshold (R-05). This one is the
     # image's default; it holds 0.3, the checkpoint SLO's threshold.
     SVCDESK_BUCKETS: "0.005,0.01,0.025,0.05,0.075,0.1,0.15,0.2,0.25,0.3,0.4,0.5,0.75,1,2.5,5"
@@ -38,7 +39,7 @@ services:
     configs:
       - source: caddyfile
         target: /etc/caddy/Caddyfile
-    depends_on: [svcdesk-stable, svcdesk-canary]
+    depends_on: [svcdesk-stable, svcdesk-canary, shadow]
 
   svcdesk-stable:
     <<: *svcdesk
@@ -47,6 +48,19 @@ services:
   svcdesk-canary:
     <<: *svcdesk
     image: ${CANARY_IMAGE:-ghcr.io/swasik/svcdesk-v2-seeded:2.0.0}
+
+  shadow:
+    image: nginx:1.30.5-alpine
+    configs:
+      - source: nginx
+        target: /etc/nginx/nginx.conf
+
+  flagd:
+    image: ghcr.io/open-feature/flagd:v0.17.0
+    command: ["start", "--uri", "file:/etc/flagd/flags.json"]
+    configs:
+      - source: flags
+        target: /etc/flagd/flags.json
 
   kb-index:                                          # Lab 3's dependency; no healthcheck: the image has no shell
     image: ghcr.io/swasik/seeded-toxic:2026
@@ -69,12 +83,49 @@ configs:
   caddyfile:
     content: |
       {
-      	admin 0.0.0.0:2019
+        admin 0.0.0.0:2019
       }
       :8080 {
-      	reverse_proxy svcdesk-stable:8080 svcdesk-canary:8080 {
-      		lb_policy weighted_round_robin 100 0
-      	}
+        reverse_proxy svcdesk-stable:8080 svcdesk-canary:8080 shadow:8080 {
+          lb_policy weighted_round_robin 100 0 0
+        }
+      }
+  nginx:
+    content: |
+      events {}
+      http {
+        access_log off;
+        resolver 127.0.0.11 valid=5s ipv6=off;
+        server {
+          listen 8080;
+          keepalive_timeout 0;
+          location / {
+            mirror /mirror;
+            mirror_request_body off;
+            set $$stable svcdesk-stable:8080;
+            proxy_pass http://$$stable;
+          }
+          location = /mirror {
+            internal;
+            set $$canary svcdesk-canary:8080;
+            proxy_pass http://$$canary$$request_uri;
+            proxy_connect_timeout 200ms;
+            proxy_send_timeout 200ms;
+            proxy_read_timeout 300ms;
+          }
+        }
+      }
+  flags:
+    content: |
+      {
+        "flags": {
+          "svcdesk-2-1": {
+            "state": "ENABLED",
+            "variants": {"on": true, "off": false},
+            "defaultVariant": "off",
+            "targeting": {"fractional": [["on", 100], ["off", 0]]}
+          }
+        }
       }
   # Two tracks, one job (R-05): your Lab 3 queries on job="svcdesk" still see the whole service, and one more
   # matcher, track="canary" or track="stable", splits it.
