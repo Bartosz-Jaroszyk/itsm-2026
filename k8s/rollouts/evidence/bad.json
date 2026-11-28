@@ -1,0 +1,149 @@
+{
+  "apiVersion": "v1",
+  "kind": "List",
+  "metadata": {"resourceVersion": ""},
+  "items": [
+    {
+      "apiVersion": "argoproj.io/v1alpha1",
+      "kind": "Rollout",
+      "metadata": {
+        "name": "svcdesk",
+        "namespace": "default",
+        "generation": 2,
+        "annotations": {
+          "evidence-provenance": "Generated static consistency fixture; not captured from a live kind cluster."
+        }
+      },
+      "spec": {
+        "template": {
+          "spec": {
+            "containers": [
+              {
+                "name": "svcdesk",
+                "image": "ghcr.io/swasik/svcdesk-v2-seeded:2.1.0-rc.1"
+              }
+            ]
+          }
+        }
+      },
+      "status": {
+        "phase": "Degraded",
+        "abort": true,
+        "replicas": 10,
+        "readyReplicas": 10,
+        "updatedReplicas": 1,
+        "currentPodHash": "hanging-candidate",
+        "stableRS": "stable-candidate",
+        "conditions": [
+          {
+            "type": "Progressing",
+            "status": "False",
+            "reason": "AnalysisRunFailed",
+            "message": "AnalysisRun failed its throughput measurement; rollout aborted."
+          },
+          {
+            "type": "Degraded",
+            "status": "True",
+            "reason": "AnalysisRunFailed",
+            "message": "Rollout aborted after failed analysis."
+          }
+        ]
+      }
+    },
+    {
+      "apiVersion": "argoproj.io/v1alpha1",
+      "kind": "AnalysisRun",
+      "metadata": {
+        "name": "svcdesk-hang-analysis",
+        "namespace": "default",
+        "annotations": {
+          "evidence-provenance": "Generated static consistency fixture; not captured from a live kind cluster."
+        }
+      },
+      "spec": {
+        "args": [
+          {
+            "name": "canary-hash",
+            "value": "hanging-candidate"
+          }
+        ],
+        "metrics": [
+          {
+            "name": "availability",
+            "initialDelay": "20s",
+            "interval": "5s",
+            "failureLimit": 0,
+            "successCondition": "len(result) == 1 && !isNaN(result[0]) && result[0] <= 0.05",
+            "provider": {
+              "prometheus": {
+                "address": "http://prometheus.monitoring.svc:9090",
+                "query": "(sum(irate(http_server_request_duration_seconds_count{job=\"svcdesk\", rollouts_pod_template_hash=\"{{args.canary-hash}}\", http_route=\"/kb/search\", http_response_status_code=~\"5..\"}[30s])) or vector(0)) / sum(irate(http_server_request_duration_seconds_count{job=\"svcdesk\", rollouts_pod_template_hash=\"{{args.canary-hash}}\", http_route=\"/kb/search\"}[30s]))"
+              }
+            }
+          },
+          {
+            "name": "latency",
+            "initialDelay": "20s",
+            "interval": "5s",
+            "failureLimit": 0,
+            "successCondition": "len(result) == 1 && !isNaN(result[0]) && result[0] <= 0.10",
+            "provider": {
+              "prometheus": {
+                "address": "http://prometheus.monitoring.svc:9090",
+                "query": "1 - sum(irate(http_server_request_duration_seconds_bucket{job=\"svcdesk\", rollouts_pod_template_hash=\"{{args.canary-hash}}\", http_route=\"/kb/search\", le=\"0.3\"}[30s])) / sum(irate(http_server_request_duration_seconds_count{job=\"svcdesk\", rollouts_pod_template_hash=\"{{args.canary-hash}}\", http_route=\"/kb/search\"}[30s]))"
+              }
+            }
+          },
+          {
+            "name": "throughput",
+            "initialDelay": "20s",
+            "interval": "5s",
+            "failureLimit": 0,
+            "successCondition": "len(result) == 1 && !isNaN(result[0]) && result[0] >= 0.5",
+            "provider": {
+              "prometheus": {
+                "address": "http://prometheus.monitoring.svc:9090",
+                "query": "min(sum by (pod) (irate(http_server_request_duration_seconds_count{job=\"svcdesk\", rollouts_pod_template_hash=\"{{args.canary-hash}}\", http_route=\"/kb/search\"}[15s])))"
+              }
+            }
+          }
+        ]
+      },
+      "status": {
+        "phase": "Failed",
+        "metricResults": [
+          {
+            "name": "availability",
+            "phase": "Error",
+            "measurements": [
+              {
+                "phase": "Error",
+                "message": "No completed candidate searches; Prometheus result was empty or NaN."
+              }
+            ]
+          },
+          {
+            "name": "latency",
+            "phase": "Error",
+            "measurements": [
+              {
+                "phase": "Error",
+                "message": "No completed candidate searches; Prometheus result was empty or NaN."
+              }
+            ]
+          },
+          {
+            "name": "throughput",
+            "phase": "Failed",
+            "measurements": [
+              {
+                "phase": "Failed",
+                "value": 0
+              }
+            ]
+          }
+        ]
+      }
+    }
+  ]
+}
